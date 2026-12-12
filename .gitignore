@@ -1,0 +1,23 @@
+# Ambiente virtual (recrie com: pip install -r requirements.txt)
+venv/
+.venv/
+
+# Cache do Python
+__pycache__/
+*.pyc
+
+# Artigo: PDF do IEEE com licença da UnB, não pode ser redistribuído
+*.pdf
+
+# Saídas geradas pelo main.py (recriadas a cada execução)
+resultados/
+
+# Texturas originais do VisTex: só são usadas por criar_mosaicos.py.
+# Tire o "#" da linha abaixo se não quiser enviá-las.
+# imagens/vistex/
+
+# Arquivos do sistema e de editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
