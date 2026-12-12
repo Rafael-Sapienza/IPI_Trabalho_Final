@@ -159,16 +159,16 @@ Para medir quanto de um padrão de onda existe em cada ponto da imagem,
 fazemos a **convolução** da imagem com um **filtro de Gabor**. O filtro é o
 **produto de duas funções**:
 
-$$
+```math
 h(x,y) = \underbrace{g(x',y')}_{\text{gaussiana}} \cdot
 \underbrace{\exp\left(2\pi j F x'\right)}_{\text{exponencial complexa}}
-$$
+```
 
 com as coordenadas giradas pelo ângulo $\theta$:
 
-$$
+```math
 x' = x\cos\theta + y\sin\theta, \qquad y' = -x\sin\theta + y\cos\theta
-$$
+```
 
 - A **exponencial complexa** $e^{2\pi j F x'} = \cos(2\pi F x') + j\sin(2\pi F x')$
   é uma onda perfeita, com frequência $F$ e orientação $\theta$. Sozinha,
@@ -177,10 +177,10 @@ $$
 
 - A **gaussiana** limita a onda a uma pequena vizinhança:
 
-  $$
+  ```math
   g(x,y) = \frac{1}{2\pi\lambda\sigma^2}
   \exp\left(-\frac{(x/\lambda)^2 + y^2}{2\sigma^2}\right)
-  $$
+  ```
 
   Com ela, a resposta do filtro num pixel só depende do que está **ao
   redor** desse pixel. É isso que permite dizer **onde** o padrão está.
@@ -205,9 +205,9 @@ $512 \times 512$ com 16 canais, são dezenas de bilhões de operações.
 Pelo **teorema da convolução**, uma convolução no espaço vira uma
 **multiplicação ponto a ponto** no domínio da frequência:
 
-$$
+```math
 f * h \;\;\xrightarrow{\;\text{FFT}\;}\;\; F(u,v)\cdot H(u,v)
-$$
+```
 
 Então basta:
 
@@ -219,9 +219,9 @@ Com a FFT, o custo cai para $O(MN \log MN)$. E o filtro de Gabor tem uma
 forma muito simples no domínio da frequência: é uma **gaussiana centrada
 no ponto $(F, \theta)$**, a "pétala" do chamado filtro *daisy petal*:
 
-$$
+```math
 H(u,v) = \exp\left\{-2\pi^2\sigma^2\left[(u' - F)^2\lambda^2 + v'^2\right]\right\}
-$$
+```
 
 Ou seja, filtrar é "recortar" do espectro da imagem uma pequena região em
 volta da frequência e da orientação do canal.
@@ -250,32 +250,32 @@ São três parâmetros: uma magnitude (I) e dois ângulos (H e S).
 Um **biquatérnio reduzido** (*reduced biquaternion*, RB) é um número com
 quatro componentes:
 
-$$
+```math
 q = q_r + q_i\, i + q_j\, j + q_k\, k
-$$
+```
 
 com as regras de multiplicação
 
-$$
+```math
 i^2 = k^2 = -1,\quad j^2 = 1,\quad ij = ji = k,\quad jk = kj = i,\quad ik = ki = -j
-$$
+```
 
 Os três parâmetros HSI cabem naturalmente nesse número, do mesmo jeito que
 um módulo e um ângulo formam um número complexo em forma polar (eq. 11 do
 artigo):
 
-$$
+```math
 f(m,n) = I \cdot e^{iH} \cdot e^{kS}
-$$
+```
 
 Expandindo com as regras acima, obtemos as quatro componentes:
 
-$$
+```math
 q_r = I\cos H\cos S,\quad
 q_i = I\sin H\cos S,\quad
 q_j = -I\sin H\sin S,\quad
 q_k = I\cos H\sin S
-$$
+```
 
 #### A grande vantagem: a FFT vira duas FFTs comuns
 
@@ -286,35 +286,35 @@ comutativos**. Por isso o teorema da convolução continua valendo.
 
 Além disso, qualquer RB pode ser escrito como **dois números complexos**:
 
-$$
+```math
 q = \underbrace{(q_r + q_i\, i)}_{a} + \underbrace{(q_j + q_k\, i)}_{b}\; j
-$$
+```
 
 Assim, a **transformada de Fourier de biquatérnios (DRBFT)** é
 simplesmente a **soma de duas FFTs complexas comuns** (eq. 8 do artigo):
 
-$$
+```math
 \text{DRBFT}\{f\} = \text{FFT}\{a\} + \text{FFT}\{b\}\, j
-$$
+```
 
 Na prática, o código guarda `a` e `b` como dois arrays complexos do NumPy
 e usa `np.fft.fft2` em cada um. A filtragem de cada canal é:
 
-$$
+```math
 g = \text{IDRBFT}\left\{\text{DRBFT}\{f\} \cdot H\right\}
 \;=\; \text{IFFT}\{\text{FFT}\{a\}\cdot H\} + \text{IFFT}\{\text{FFT}\{b\}\cdot H\}\, j
-$$
+```
 
 ### 3.4. Etapa 3: três amplitudes por pixel e por canal
 
 A saída de cada canal, em cada pixel, é outro biquatérnio
-$g = a' + b'\,j$. Dele extraímos **três amplitudes (normas)**:
+$g = a' + b'\thinspace j$. Dele extraímos **três amplitudes (normas)**:
 
 | Característica | Fórmula | Significado |
 |---|---|---|
 | Amplitude RB completa | $\sqrt{\lvert a'\rvert^2 + \lvert b'\rvert^2}$ | energia total do padrão |
-| Amplitude da 1ª parte | $\lvert a'\rvert = \lvert q_r + q_i\, i\rvert$ | parte ligada a $\cos S$ (cor menos saturada) |
-| Amplitude da 2ª parte | $\lvert b'\rvert = \lvert q_j + q_k\, i\rvert$ | parte ligada a $\sin S$ (cor mais saturada) |
+| Amplitude da 1ª parte | $\lvert a'\rvert = \lvert q_r + q_i\thinspace  i\rvert$ | parte ligada a $\cos S$ (cor menos saturada) |
+| Amplitude da 2ª parte | $\lvert b'\rvert = \lvert q_j + q_k\thinspace  i\rvert$ | parte ligada a $\sin S$ (cor mais saturada) |
 
 Segundo o artigo, usar três amplitudes em vez de uma dá mais poder de
 discriminação. Com $K$ canais, **cada pixel passa a ser descrito por um
