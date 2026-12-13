@@ -78,12 +78,8 @@ Uso direto (para testes e figuras)
 
 
 
-import sys
 
-from matplotlib.patches import Rectangle
-import matplotlib.pyplot as plt
-import numpy as np
-import cv2
+
 
 
 
@@ -104,8 +100,6 @@ SUAVIZACAO	2	        0	        4	        2
 """
 
 
-# Parâmetros default do CSA (podem ser alterados na chamada das funções)
-
 EXP = 0
 ALFA = 0.01
 MAX_CANAIS = 16
@@ -114,8 +108,20 @@ F_MIN = 0.01
 F_MAX = 0.35
 SUAVIZACAO = 0.0
 
-
 FATOR_SIGMA = 0.56
+
+
+
+
+import sys
+
+from matplotlib.patches import Rectangle
+import matplotlib.pyplot as plt
+import numpy as np
+import cv2
+
+
+
 
 
 def carregar_imagem(caminho):
