@@ -1,308 +1,431 @@
+"""
+csa.py — Detecção automática dos canais de Gabor (Seção 2.2 do artigo).
+
+A partir do espectro de potência da imagem em tons de cinza, encontra os picos
+espectrais com o Converging Squares Algorithm (CSA, O'Gorman & Sanderson, 1984).
+Cada pico define um canal: a frequência e a orientação de um filtro de Gabor
+do banco usado na etapa seguinte (rb_gabor.py).
+
+Função principal
+----------------
+    detectar_canais(rgb) -> [(F, theta), ...]
+
+    Entrada:
+        rgb    imagem RGB, array (M, N, 3), valores float em [0, 1]
+               (use carregar_imagem(), que já converte o BGR do OpenCV para RGB)
+
+    Saída:
+        lista de canais, um por pico encontrado, em que
+        F      frequência radial em ciclos/pixel (mesma convenção de np.fft.fftfreq)
+        theta  orientação em GRAUS, no intervalo [0, 180)
+               (use em_graus=False para receber em radianos)
+
+    Convenção dos eixos: u acompanha as colunas (x) e v acompanha as linhas
+    (y, para baixo). theta é o ângulo do vetor (u, v), o mesmo da Eq. 1 do
+    artigo: x' = x·cos(theta) + y·sin(theta).
+
+Exemplo de uso em outro módulo
+------------------------------
+    from csa import carregar_imagem, detectar_canais
+
+    rgb = carregar_imagem("Imagens/mosaico_1.png")
+    canais = detectar_canais(rgb)
+    for F, theta in canais:
+        ...  # criar um filtro de Gabor centrado em (F, theta)
+
+Etapas
+------
+    1. espectro():             cinza -> remove a média -> janela de Hanning -> |FFT|²
+    2. preparar():             suaviza o espectro, branqueia (opcional, × F**expoente)
+                               e mantém só a faixa F_MIN <= F <= F_MAX
+    3. csa():                  acha UM pico com o Converging Squares Algorithm
+    4. detectar_canais_csa():  roda o CSA em laço; após cada pico, apaga do espectro
+                               a banda coberta pelo filtro desse canal (o pico e o
+                               simétrico), até o critério de parada
+
+Parâmetros (constantes no topo do arquivo; podem ser passados na chamada)
+-------------------------------------------------------------------------
+    F_MIN        frequências abaixo disso são ignoradas (DC, variações lentas
+                 de brilho, fronteiras do mosaico)
+    F_MAX        frequências acima disso são ignoradas (quase só ruído)
+    EXP          expoente do branqueamento; compensa a queda de energia com a
+                 frequência típica de texturas naturais (0 = desliga)
+    SUAVIZACAO   desvio da gaussiana aplicada ao espectro (para imagem de 512 px;
+                 escala com o tamanho); transforma picos estreitos em densidade
+                 de energia (0 = desliga)
+    ALFA         limiar relativo de parada: para quando a intensidade do pico
+                 atual < ALFA × intensidade do primeiro pico
+    FATOR_SIGMA  sigma = FATOR_SIGMA / F (0.56 -> banda de 1 oitava); define a
+                 região do espectro apagada por cada canal. Deve ser o mesmo
+                 valor usado nos filtros de Gabor de rb_gabor.py
+    MAX_CANAIS   limite de segurança para o número de canais
+
+Adaptações em relação ao artigo
+-------------------------------
+    - Critério de parada: o artigo cita um "limiar relativo" descrito em
+      Tan (1995), sem detalhá-lo; aqui usamos ALFA × intensidade do 1º pico.
+    - Janela de Hanning, suavização do espectro, faixa [F_MIN, F_MAX],
+      branqueamento opcional e supressão de cada canal pela banda do seu
+      filtro não aparecem no artigo; foram adicionados porque, sem eles, o
+      espectro de texturas naturais leva o CSA a achar picos colados no
+      centro, canais duplicados ou a ignorar texturas de energia espalhada.
+
+Uso direto (para testes e figuras)
+----------------------------------
+    python csa.py                          -> usa a imagem padrão
+    python csa.py Imagens/mosaico_1.png    -> usa a imagem indicada
+"""
+
+
+
+import sys
+
+from matplotlib.patches import Rectangle
+import matplotlib.pyplot as plt
 import numpy as np
-from scipy.ndimage import gaussian_filter
+import cv2
 
 
-def converter_para_cinza(imagem_rgb: np.ndarray) -> np.ndarray:
+
+"""
+Parametros ideais para cada imagem de mosaico:
+
+
+Parâmetro	mosaico1	mosaico2	mosaico3	mosaico4
+
+EXP	        0,5	        0	        1	        1
+ALFA	    0,005	    0,01	    0,005	    0,005
+MAX_CANAIS	16	        16	        24	        24
+
+F_MIN	    0,01	    0,01	    0,01	    0,02
+F_MAX	    0,35	    0,35	    0,35	    0,45
+SUAVIZACAO	2	        0	        4	        2
+
+"""
+
+
+# Parâmetros default do CSA (podem ser alterados na chamada das funções)
+
+EXP = 0
+ALFA = 0.01
+MAX_CANAIS = 16
+
+F_MIN = 0.01
+F_MAX = 0.35
+SUAVIZACAO = 0.0
+
+
+FATOR_SIGMA = 0.56
+
+
+def carregar_imagem(caminho):
+    img = cv2.imread(caminho)
+    if img is None:
+        raise FileNotFoundError(f"Não consegui abrir a imagem: {caminho}")
+
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    return img.astype(float) / 255.0
+
+
+def grade_frequencias(H, W):
+    """Frequência (u, v) de cada posição do espectro centralizado, em ciclos/pixel.
+    u acompanha as colunas e v as linhas (mesma convenção do np.fft.fftfreq)."""
+    v = np.fft.fftshift(np.fft.fftfreq(H))[:, None]
+    u = np.fft.fftshift(np.fft.fftfreq(W))[None, :]
+    return np.broadcast_to(u, (H, W)), np.broadcast_to(v, (H, W))
+
+def espectro(rgb, usar_janela=False):
+    """Calcula o espectro de potência da imagem rgb.
+    Se usar_janela=True, aplica uma janela de Hanning antes da FFT.
     """
-    Converte uma imagem RGB para tons de cinza.
-
-    Parameters
-    ----------
-    imagem_rgb : np.ndarray
-        Imagem de formato (M, N, 3).
-
-    Returns
-    -------
-    np.ndarray
-        Imagem em tons de cinza, formato (M, N).
-    """
-
-    if imagem_rgb.ndim != 3 or imagem_rgb.shape[2] != 3:
-        raise ValueError("A imagem deve possuir formato (M, N, 3).")
-
-    # Converte todos os elementos para float
-    imagem = imagem_rgb.astype(np.float64)
-
-    r = imagem[:, :, 0]
-    g = imagem[:, :, 1]
-    b = imagem[:, :, 2]
-
-    cinza = 0.299 * r + 0.587 * g + 0.114 * b
-
-    return cinza
+    g = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2GRAY)
+    g = g - g.mean()
+    if usar_janela:
+        jan = np.outer(np.hanning(g.shape[0]), np.hanning(g.shape[1]))
+        g = g * jan
+    F = np.fft.fft2(g)
+    F = np.fft.fftshift(F)
+    return np.abs(F) ** 2
 
 
-def calcular_espectro(imagem_cinza: np.ndarray) -> np.ndarray:
-    """
-    Calcula a FFT 2D e o espectro de potência.
-
-    Antes da FFT:
-    - a média é subtraída (remove o componente DC);
-    - aplica-se uma janela de Hann 2D. Sem ela, as bordas da imagem
-      (que não é periódica) geram uma "cruz" de energia nos eixos
-      do espectro, que o CSA confunde com picos de textura.
-
-    Returns
-    -------
-    np.ndarray
-        Espectro de potência com a frequência zero centralizada.
-    """
-
-    altura, largura = imagem_cinza.shape
-
-    imagem = imagem_cinza - imagem_cinza.mean()
-
-    janela = np.outer(np.hanning(altura), np.hanning(largura))
-
-    # Aplica a FFT em 2 dimensões
-    transformada = np.fft.fft2(imagem * janela)
-
-    # Move a frequência 0 para o centro da imagem
-    transformada = np.fft.fftshift(transformada)
-
-    espectro = np.abs(transformada) ** 2
-
-    return espectro
 
 
-def detectar_pico_csa(espectro: np.ndarray) -> tuple[int, int]:
-    """
-    Localiza um pico utilizando o Converging Squares Algorithm
-    (O'Gorman e Sanderson, 1984).
+def preparar(P, f_min=F_MIN, f_max=F_MAX, expoente=EXP, suavizacao=SUAVIZACAO):
+    """Prepara o espectro para o CSA: suaviza, (opcionalmente) branqueia e
+    mantém só a faixa de frequências [f_min, f_max]."""
+    P = P.copy()
+    H, W = P.shape
 
-    A cada iteração, a região quadrada atual (lado n) é dividida em
-    quatro sub-regiões sobrepostas de lado n - 1; escolhe-se aquela
-    de maior soma (maior "densidade" de energia) e o processo
-    continua até restar um único ponto.
+    if suavizacao > 0:
+        s = suavizacao * max(H, W) / 512.0         # escala com o tamanho da imagem
+        P = cv2.GaussianBlur(P, (0, 0), s)
 
-    As somas são obtidas em O(1) com uma imagem integral, o que
-    deixa o algoritmo rápido mesmo para espectros grandes.
+    u, v = grade_frequencias(H, W)
+    F = np.hypot(u, v)
 
-    Returns
-    -------
-    tuple[int, int]
-        Coordenadas (linha, coluna) do pico.
-    """
+    P = P * F ** expoente                          # branqueamento (EXP = 0 desliga)
+    P[(F < f_min) | (F > f_max)] = 0               # mantém só a faixa de interesse
+    return P
 
-    if espectro.ndim != 2:
-        raise ValueError("O espectro deve ser uma matriz 2D.")
 
-    if espectro.size == 0:
-        raise ValueError("O espectro não pode estar vazio.")
 
-    if not np.all(np.isfinite(espectro)):
-        raise ValueError("O espectro contém valores inválidos.")
+def soma(S, y, x, h, w):
+    """Soma de P no retângulo de canto (y, x), altura h e largura w."""
+    return S[y + h, x + w] - S[y, x + w] - S[y + h, x] + S[y, x]
 
-    # Imagem integral com uma linha/coluna de zeros no início:
-    # soma(y0:y1, x0:x1) = I[y1,x1] - I[y0,x1] - I[y1,x0] + I[y0,x0]
-    integral = np.zeros(
-        (espectro.shape[0] + 1, espectro.shape[1] + 1)
-    )
-    integral[1:, 1:] = espectro.cumsum(axis=0).cumsum(axis=1)
+def csa(P, historico=None):
 
-    def soma(y0, x0, alt, larg):
-        y1, x1 = y0 + alt, x0 + larg
-        return (
-            integral[y1, x1] - integral[y0, x1]
-            - integral[y1, x0] + integral[y0, x0]
-        )
+    H, W = P.shape
 
-    # Região inicial: matriz inteira
-    linha, coluna = 0, 0
-    altura, largura = espectro.shape
+    S = np.zeros((H + 1, W + 1))
+    S[1:, 1:] = P.cumsum(axis=0).cumsum(axis=1)
 
-    while altura > 1 or largura > 1:
 
-        # Lados das quatro regiões sobrepostas
-        nova_altura = max(altura - 1, 1)
-        nova_largura = max(largura - 1, 1)
 
-        deslocamentos = [
-            (0, 0),
-            (0, largura - nova_largura),
-            (altura - nova_altura, 0),
-            (altura - nova_altura, largura - nova_largura)
+    # Começa com um retângulo do tamanho do espectro inteiro
+    y, x = 0, 0
+    h, w = H, W
+
+    while h > 1 or w > 1:
+        if historico is not None:
+            historico.append((y, x, h, w))
+
+        nh, nw = max(h - 1, 1), max(w - 1, 1)     # novo tamanho: 1 pixel menor
+        candidatos = [
+            (y,          x),
+            (y,          x + w - nw),
+            (y + h - nh, x),
+            (y + h - nh, x + w - nw),
         ]
 
-        somas = [
-            soma(linha + dy, coluna + dx, nova_altura, nova_largura)
-            for dy, dx in deslocamentos
-        ]
+        # fica com o candidato de maior energia
+        y, x = max(candidatos, key=lambda c: soma(S, c[0], c[1], nh, nw))
+        h, w = nh, nw
 
-        # Região com maior densidade (maior soma)
-        dy, dx = deslocamentos[int(np.argmax(somas))]
-
-        linha += dy
-        coluna += dx
-        altura, largura = nova_altura, nova_largura
-
-    return linha, coluna
+    return y, x
 
 
-def coordenadas_para_frequencia(
-    linha: int,
-    coluna: int,
-    altura: int,
-    largura: int
-) -> tuple[float, float]:
-    """
-    Converte coordenadas do espectro em frequência radial
-    (ciclos/pixel) e orientação (graus).
-
-    A orientação é considerada módulo 180 graus, pois
-    frequências opostas representam a mesma orientação
-    de uma textura real.
-    """
-
-    frequencias_y = np.fft.fftshift(np.fft.fftfreq(altura))
-    frequencias_x = np.fft.fftshift(np.fft.fftfreq(largura))
-
-    fy = frequencias_y[linha]
-    fx = frequencias_x[coluna]
-
-    frequencia = np.sqrt(fx**2 + fy**2)
-
-    angulo = np.degrees(np.arctan2(fy, fx)) % 180.0
-
-    return float(frequencia), float(angulo)
-
-
-def resposta_canal(formato, frequencia, angulo, sigma):
-    """
-    Resposta em frequência (centralizada) de um canal Gabor nas duas
-    orientações opostas (angulo e angulo + 180). É usada para apagar
-    do espectro a banda já coberta por um canal detectado.
-    """
-
-    altura, largura = formato
-
-    fy = np.fft.fftshift(np.fft.fftfreq(altura))
-    fx = np.fft.fftshift(np.fft.fftfreq(largura))
-    U, V = np.meshgrid(fx, fy)
-
+def resposta_canal(formato, F0, theta, fator_sigma=FATOR_SIGMA):
+    """Resposta em frequência do filtro de Gabor do canal (F0, theta), nos dois
+    lóbulos (theta e theta + π). Vale 1 no centro do canal e cai para 0 longe dele.
+    É usada para apagar do espectro a banda já coberta por um canal."""
+    u, v = grade_frequencias(*formato)
+    sigma = fator_sigma / F0                       # banda de 1 oitava
     resposta = np.zeros(formato)
-
-    for theta in (np.radians(angulo), np.radians(angulo) + np.pi):
-        U_rot = U * np.cos(theta) + V * np.sin(theta)
-        V_rot = -U * np.sin(theta) + V * np.cos(theta)
-
-        resposta = np.maximum(
-            resposta,
-            np.exp(
-                -2.0 * np.pi**2 * sigma**2
-                * ((U_rot - frequencia)**2 + V_rot**2)
-            )
-        )
-
+    for t in (theta, theta + np.pi):               # o pico e o seu simétrico
+        u_rot = u * np.cos(t) + v * np.sin(t)      # gira os eixos para a direção do canal
+        v_rot = -u * np.sin(t) + v * np.cos(t)
+        lobulo = np.exp(-2 * np.pi**2 * sigma**2 * ((u_rot - F0)**2 + v_rot**2))  # Eq. 3, λ = 1
+        resposta = np.maximum(resposta, lobulo)
     return resposta
 
+def detectar_canais_csa(Q, alfa=ALFA, max_canais=MAX_CANAIS, fator_sigma=FATOR_SIGMA):
+    """Acha vários picos no espectro preparado, rodando o CSA em laço.
 
-def detectar_canais(
-    imagem_rgb: np.ndarray,
-    limiar_relativo: float = 0.02,
-    frequencia_minima: float = 0.03,
-    frequencia_maxima: float = 0.35,
-    max_canais: int = 16,
-    fator_sigma: float = 0.56,
-    suavizacao_espectro: float = 2.0
-) -> list[tuple[float, float]]:
+    alfa:        para quando a intensidade do pico < alfa × intensidade do 1º pico
+    fator_sigma: largura dos filtros (define quanto do espectro cada canal apaga)
+    Saída:       lista [(F, θ), ...], F em ciclos/pixel, θ em radianos [0, π)
     """
-    Detecta canais espectrais em uma imagem RGB (seção 2.2 do artigo).
-
-    Parameters
-    ----------
-    limiar_relativo : float
-        A busca termina quando o pico encontrado tem potência menor
-        que limiar_relativo vezes a potência do primeiro pico
-        (limiar relativo de Tan, 1995).
-
-    suavizacao_espectro : float
-        Desvio (em amostras, para uma imagem de 512 px) da gaussiana
-        aplicada ao espectro de potência antes da busca. 0 desliga.
-
-    frequencia_minima, frequencia_maxima : float
-        Faixa de frequências radiais permitida, em ciclos/pixel.
-        Em imagens naturais quase toda a energia está perto da
-        frequência zero; sem excluir essa região, o CSA só encontra
-        "picos" com período do tamanho da imagem, que não descrevem
-        textura nenhuma. 0.03 ciclos/pixel = período de ~33 pixels.
-
-    max_canais : int
-        Quantidade máxima de canais.
-
-    fator_sigma : float
-        sigma = fator_sigma / frequência (0.56 -> banda de 1 oitava).
-        Usado para apagar do espectro a região coberta por cada canal
-        já detectado, evitando canais redundantes.
-
-    Returns
-    -------
-    list[tuple[float, float]]
-        Lista de pares (frequência, ângulo).
-    """
-
-    cinza = converter_para_cinza(imagem_rgb)
-
-    espectro = calcular_espectro(cinza)
-
-    altura, largura = espectro.shape
-
-    # Densidade de energia: o espectro é levemente suavizado. Texturas
-    # naturais espalham a energia numa região do espectro, enquanto
-    # texturas periódicas geram picos estreitos e altíssimos; sem a
-    # suavização, esses picos estreitos dominam o limiar relativo e as
-    # demais texturas ficam sem canal.
-    if suavizacao_espectro > 0:
-        espectro = gaussian_filter(
-            espectro,
-            suavizacao_espectro * max(altura, largura) / 512.0
-        )
-
-    # Frequência radial de cada posição do espectro
-    fy = np.fft.fftshift(np.fft.fftfreq(altura))
-    fx = np.fft.fftshift(np.fft.fftfreq(largura))
-    U, V = np.meshgrid(fx, fy)
-    raio = np.sqrt(U**2 + V**2)
-
-    # Mantém apenas a faixa de frequências de interesse
-    faixa = (raio >= frequencia_minima) & (raio <= frequencia_maxima)
-
-    # Cópia para que a supressão não altere o espectro original
-    espectro_trabalho = np.where(faixa, espectro, 0.0)
-
-    if np.max(espectro_trabalho) <= 0:
-        return []
+    Q = Q.copy()
+    H, W = Q.shape
+    u_grade, v_grade = grade_frequencias(H, W)
 
     canais = []
-    intensidade_inicial = None
+    ref = None
 
     for _ in range(max_canais):
+        y, x = csa(Q)
+        intensidade = Q[y, x]            # o espectro já foi suavizado em preparar()
 
-        # Encontra o próximo pico
-        linha, coluna = detectar_pico_csa(espectro_trabalho)
-
-        intensidade = espectro_trabalho[linha, coluna]
-
-        if intensidade_inicial is None:
-            intensidade_inicial = intensidade
-
-        # Critério de parada por limiar relativo
-        if intensidade <= 0 or intensidade < limiar_relativo * intensidade_inicial:
+        if ref is None:
+            ref = intensidade
+        if intensidade <= 0 or intensidade < alfa * ref:
             break
 
-        frequencia, angulo = coordenadas_para_frequencia(
-            linha,
-            coluna,
-            altura,
-            largura
-        )
+        u, v = u_grade[y, x], v_grade[y, x]
+        F = np.hypot(u, v)
+        theta = np.arctan2(v, u) % np.pi
+        canais.append((F, theta))
 
-        canais.append((frequencia, angulo))
-
-        # Suprime o pico, o simétrico e toda a banda coberta pelo canal
-        sigma = fator_sigma / frequencia
-        espectro_trabalho *= 1.0 - resposta_canal(
-            espectro.shape, frequencia, angulo, sigma
-        )
+        # apaga a banda coberta pelo filtro desse canal (o pico e o simétrico)
+        Q *= 1.0 - resposta_canal(Q.shape, F, theta, fator_sigma)
 
     return canais
+
+
+def detectar_canais(rgb, f_min=F_MIN, f_max=F_MAX, expoente=EXP,
+                    suavizacao=SUAVIZACAO, alfa=ALFA,
+                    max_canais=MAX_CANAIS, fator_sigma=FATOR_SIGMA,
+                    em_graus=True):
+    P = espectro(rgb, usar_janela=True)
+    Q = preparar(P, f_min, f_max, expoente, suavizacao)
+    canais = detectar_canais_csa(Q, alfa, max_canais, fator_sigma)   # radianos
+    if em_graus:
+        canais = [(float(F), float(np.degrees(theta))) for F, theta in canais]
+    return canais
+
+########################################
+#        Exibição de resultados        #
+########################################
+
+
+
+def mostrar_espectro(rgb, titulo):
+    """Mostra a imagem e o espectro com e sem janela, lado a lado."""
+    P_sem = espectro(rgb, usar_janela=False)
+    P_com = espectro(rgb, usar_janela=True)
+
+    M, N = rgb.shape[:2]
+    # eixos em ciclos/pixel, para ler F direto no gráfico
+    extent = [-0.5, 0.5, 0.5, -0.5]
+
+    fig, ax = plt.subplots(1, 3, figsize=(15, 5))
+    ax[0].imshow(rgb)
+    ax[0].set_title(titulo)
+    ax[0].axis("off")
+
+    ax[1].imshow(np.log1p(P_sem), cmap="gray", extent=extent)
+    ax[1].set_title("Espectro SEM janela (repare na cruz)")
+    ax[1].set_xlabel("u (ciclos/pixel)")
+    ax[1].set_ylabel("v (ciclos/pixel)")
+
+    ax[2].imshow(np.log1p(P_com), cmap="gray", extent=extent)
+    ax[2].set_title("Espectro COM janela de Hanning")
+    ax[2].set_xlabel("u (ciclos/pixel)")
+    ax[2].set_ylabel("v (ciclos/pixel)")
+
+    plt.tight_layout()
+    plt.show()
+
+def mostrar_canais(rgb, **parametros):
+    """Mostra os canais encontrados sobre o espectro preparado."""
+    parametros.pop("em_graus", None)
+    canais = detectar_canais(rgb, em_graus=True, **parametros)
+    Q = preparar(espectro(rgb, usar_janela=True),
+                 parametros.get("f_min", F_MIN),
+                 parametros.get("f_max", F_MAX),
+                 parametros.get("expoente", EXP),
+                 parametros.get("suavizacao", SUAVIZACAO))
+    fator_sigma = parametros.get("fator_sigma", FATOR_SIGMA)
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.imshow(np.log1p(Q), cmap="gray", extent=[-0.5, 0.5, 0.5, -0.5])
+    for i, (F, theta_graus) in enumerate(canais, start=1):
+        theta = np.radians(theta_graus)
+        largura = F / (2 * np.pi * fator_sigma)          # largura de banda do filtro
+        for s in (1, -1):                                 # o pico e o simétrico
+            u, v = s * F * np.cos(theta), s * F * np.sin(theta)
+            ax.add_patch(plt.Circle((u, v), largura, fill=False, edgecolor="red"))
+            ax.text(u, v, str(i), color="yellow", ha="center", va="center", fontsize=12)
+    ax.set_title(f"{len(canais)} canais encontrados")
+    ax.set_xlabel("u (ciclos/pixel)")
+    ax.set_ylabel("v (ciclos/pixel)")
+    plt.tight_layout()
+    plt.show()
+    return canais
+
+def mostrar_preparacao(rgb, f_min=F_MIN):
+    """Mostra o espectro antes e depois da preparação."""
+    P = espectro(rgb, usar_janela=True)
+    Q = preparar(P, f_min)
+    extent = [-0.5, 0.5, 0.5, -0.5]
+
+    # teste numérico rápido: onde está o ponto mais forte que sobrou?
+    H, W = Q.shape
+    y, x = np.unravel_index(np.argmax(Q), Q.shape)   # linha e coluna do máximo
+    u, v = (x - W // 2) / W, (y - H // 2) / H
+    F = np.hypot(u, v)
+    theta = np.rad2deg(np.arctan2(v, u) % np.pi)
+    print(f"Máximo do espectro preparado: F = {F:.3f} ciclos/pixel, θ = {theta:.1f}°")
+
+    fig, ax = plt.subplots(1, 2, figsize=(10, 5))
+    ax[0].imshow(np.log1p(P), cmap="gray", extent=extent)
+    ax[0].set_title("Espectro com janela")
+    ax[1].imshow(np.log1p(Q), cmap="gray", extent=extent)
+    ax[1].set_title(f"Preparado (f_min = {f_min})")
+    for a in ax:
+        a.set_xlabel("u (ciclos/pixel)")
+        a.set_ylabel("v (ciclos/pixel)")
+    plt.tight_layout()
+    plt.show()
+
+def mostrar_csa(rgb, f_min=F_MIN):
+    """Roda o CSA no espectro preparado e mostra o caminho dos quadrados."""
+    Q = preparar(espectro(rgb, usar_janela=True), f_min)
+    H, W = Q.shape
+
+    hist = []
+    y, x = csa(Q, historico=hist)
+
+    u, v = (x - W // 2) / W, (y - H // 2) / H
+    F = np.hypot(u, v)
+    theta = np.rad2deg(np.arctan2(v, u) % np.pi)
+    # print(f"Pico do CSA: linha {y}, coluna {x} -> F = {F:.3f} ciclos/pixel, θ = {theta:.1f}°")
+
+    ym, xm = np.unravel_index(np.argmax(Q), Q.shape)   # máximo absoluto, para comparar
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.imshow(np.log1p(Q), cmap="gray")
+    # desenha 8 quadrados ao longo do caminho, do primeiro ao último
+    for i in np.linspace(0, len(hist) - 1, 8).astype(int):
+        yy, xx, hh, ww = hist[i]
+        ax.add_patch(Rectangle((xx - 0.5, yy - 0.5), ww, hh,
+                               fill=False, edgecolor="yellow", linewidth=1))
+    ax.plot(x, y, "r+", markersize=20, markeredgewidth=2, label="pico do CSA")
+    ax.plot(xm, ym, "cx", markersize=12, markeredgewidth=2, label="máximo absoluto")
+    ax.legend(loc="lower right")
+    ax.set_title(f"CSA: F = {F:.3f}, θ = {theta:.1f}°")
+    plt.tight_layout()
+    plt.show()
+
+def mostrar_resposta_canais(rgb, canais):
+    """
+    Filtra a imagem (em cinza) com uma gaussiana em cada (F, θ) e mostra
+    onde cada canal responde. É só para conferência visual.
+    """
+
+    if not canais:
+        print("Nenhum canal para mostrar."); return
+
+    g = cv2.cvtColor(rgb.astype(np.float32), cv2.COLOR_RGB2GRAY)
+    M, N = g.shape
+    u = np.fft.fftfreq(N)[None, :]          # mesma convenção: u nas colunas
+    v = np.fft.fftfreq(M)[:, None]          # v nas linhas
+    G = np.fft.fft2(g - g.mean())
+
+    n = len(canais)
+    fig, ax = plt.subplots(1, n + 1, figsize=(3 * (n + 1), 3))
+    ax[0].imshow(rgb)
+    ax[0].set_title("imagem")
+    for i, (F, theta_graus) in enumerate(canais, start=1):
+        theta = np.radians(theta_graus)
+        u0, v0 = F * np.cos(theta), F * np.sin(theta)
+        sigma_f = F / (2 * np.pi * FATOR_SIGMA)     # mesma banda do filtro real
+        H = np.exp(-((u - u0) ** 2 + (v - v0) ** 2) / (2 * sigma_f ** 2))
+        resposta = np.abs(np.fft.ifft2(G * H))     # amplitude da saída do filtro
+        ax[i].imshow(resposta, cmap="gray")
+        ax[i].set_title(f"{i}: F={F:.2f}, θ={theta_graus:.0f}°")
+    for a in ax:
+        a.axis("off")
+    plt.tight_layout()
+    plt.show()
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        caminho = sys.argv[1]
+        rgb = carregar_imagem(caminho)
+        titulo = caminho
+    else:
+        caminho = "Imagens/mosaico1.png"
+        rgb = carregar_imagem(caminho)
+        titulo = "imagem de teste"
+
+    # canais = mostrar_canais(rgb, expoente=1, alfa=0.1, suavizacao=2.0, fator_sigma=0.56, f_min=0.03, f_max=0.35)
+    canais = mostrar_canais(rgb)
+
+    print(f"Foram achados {len(canais)} canais")
+
+    for F, theta in canais:
+        print(f"  F = {F:.3f}, θ = {theta:.1f}°")
+
+    mostrar_resposta_canais(rgb, canais)
